@@ -71,6 +71,12 @@ class PureHelpers(unittest.TestCase):
         self.assertFalse(kpc.debounced(kpc.BOT_EMAIL, int(now) - 31 * 60, now))
         self.assertFalse(kpc.debounced("fixture@nebbos.ai", int(now) - 60, now))
 
+    def test_draft_waits_a_day_after_the_bots_last_merge(self) -> None:
+        now = time.time()
+        self.assertTrue(kpc.draft_waits(int(now) - 2 * 3600, now))
+        self.assertFalse(kpc.draft_waits(int(now) - 25 * 3600, now))
+        self.assertFalse(kpc.draft_waits(None, now))
+
     def test_pr_from_node_reads_queue_auto_merge_and_labels(self) -> None:
         pr = kpc.pr_from_node(
             {
@@ -236,6 +242,32 @@ class ProcessPr(unittest.TestCase):
         self.repo.commit_on("main", "origin/main", [("app.py", "bottom = 1", "bottom = 2")])
         outcome, _ = self.run_pr(self.pr(tip))
         self.assertTrue(outcome.result.startswith("skipped(bot updated it"), outcome.result)
+
+    def bot_env_hours_ago(self, hours: float) -> dict[str, str]:
+        stamp = f"@{int(time.time() - hours * 3600)} +0000"
+        return {**kpc.BOT_ENV, "GIT_AUTHOR_DATE": stamp, "GIT_COMMITTER_DATE": stamp}
+
+    def test_draft_the_bot_updated_under_a_day_ago_waits(self) -> None:
+        env = self.bot_env_hours_ago(2)
+        tip = self.repo.commit_on("feat/x", "origin/main", [("app.py", "top = 1", "top = 2")], env=env)
+        self.repo.commit_on("main", "origin/main", [("app.py", "bottom = 1", "bottom = 2")])
+        outcome, _ = self.run_pr(self.pr(tip, is_draft=True))
+        self.assertTrue(outcome.result.startswith("skipped(draft took main"), outcome.result)
+        self.assertEqual(self.repo.remote_tip("feat/x"), tip)
+
+    def test_ready_pr_the_bot_updated_under_a_day_ago_is_merged(self) -> None:
+        env = self.bot_env_hours_ago(2)
+        tip = self.repo.commit_on("feat/x", "origin/main", [("app.py", "top = 1", "top = 2")], env=env)
+        self.repo.commit_on("main", "origin/main", [("app.py", "bottom = 1", "bottom = 2")])
+        outcome, _ = self.run_pr(self.pr(tip))
+        self.assertEqual(outcome.result, "updated")
+
+    def test_draft_the_bot_updated_over_a_day_ago_is_merged(self) -> None:
+        env = self.bot_env_hours_ago(25)
+        tip = self.repo.commit_on("feat/x", "origin/main", [("app.py", "top = 1", "top = 2")], env=env)
+        self.repo.commit_on("main", "origin/main", [("app.py", "bottom = 1", "bottom = 2")])
+        outcome, _ = self.run_pr(self.pr(tip, is_draft=True))
+        self.assertEqual(outcome.result, "updated")
 
     def test_head_moved_since_listing_is_left_for_the_next_run(self) -> None:
         self.repo.commit_on("feat/x", "origin/main", [("app.py", "top = 1", "top = 2")])

@@ -16,6 +16,9 @@ What, per open same-repo PR targeting the base branch (drafts included):
     rebase" with "only users with push access can use that command", 2026-11-04,
     nebos-backend #1845); a trial merge labels it "conflict" when it would conflict;
   - head commit is this bot's own and under DEBOUNCE_MINUTES old: skipped;
+  - a draft that took main from this bot under DRAFT_INTERVAL_HOURS ago: skipped, so a draft
+    takes main at most once a day and a ready PR on every overlap (founder answer 11 Dec 2026,
+    decision 9b77d8c2, PHTW-418: bot merges into drafts re-ran most of the PR checks we paid for);
   - otherwise merge main in a throwaway worktree. Conflicts only in generated paths take
     main's copy and the caller's regen command rebuilds them; then the merge is committed
     as the bot and pushed with a plain push (never a force-push: a push that raced a
@@ -54,6 +57,8 @@ BOT_ENV = {
     "GIT_COMMITTER_EMAIL": BOT_EMAIL,
 }
 DEBOUNCE_MINUTES = 30
+# A draft takes main from this bot at most once per this many hours (PHTW-418).
+DRAFT_INTERVAL_HOURS = 24
 CONFLICT_LABEL = "conflict"
 CONFLICT_LABEL_COLOR = "B60205"
 CONFLICT_LABEL_DESCRIPTION = "Merging main conflicts in a file that is not generated (keep-prs-current)"
@@ -156,6 +161,11 @@ def debounced(
     return author_email.lower() == BOT_EMAIL.lower() and now_epoch - commit_epoch < minutes * 60
 
 
+def draft_waits(last_bot_epoch: int | None, now_epoch: float, hours: int = DRAFT_INTERVAL_HOURS) -> bool:
+    """True when a draft took main from this bot under ``hours`` ago (PHTW-418)."""
+    return last_bot_epoch is not None and now_epoch - last_bot_epoch < hours * 3600
+
+
 def pr_from_node(node: dict) -> Pr:
     return Pr(
         number=int(node["number"]),
@@ -196,6 +206,15 @@ def _bot_git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
 def _names(cwd: Path, *args: str) -> list[str]:
     out = _git(cwd, *args).stdout
     return [ln for ln in out.splitlines() if ln]
+
+
+def last_bot_commit(root: Path, main_sha: str, tip: str) -> int | None:
+    """Commit time of this bot's newest commit on the PR branch and not on main, or None."""
+    for row in _git(root, "log", "--format=%ct %ae", f"{main_sha}..{tip}").stdout.splitlines():
+        epoch, _, email = row.partition(" ")
+        if email.strip().lower() == BOT_EMAIL.lower():
+            return int(epoch)
+    return None
 
 
 def _abort(wt: Path) -> None:
@@ -312,6 +331,8 @@ def process_pr(
     commit_epoch, author_email = int(stamp[0]), (stamp[1] if len(stamp) > 1 else "")
     if not is_dependabot(pr.author) and debounced(author_email, commit_epoch, now()):
         return out(f"skipped(bot updated it under {DEBOUNCE_MINUTES} min ago)", shared)
+    if pr.is_draft and draft_waits(last_bot_commit(root, main_sha, tip), now()):
+        return out(f"skipped(draft took main under {DRAFT_INTERVAL_HOURS} h ago)", shared)
 
     with tempfile.TemporaryDirectory(prefix="keep-prs-current-") as tmp:
         wt = Path(tmp) / "pr"
