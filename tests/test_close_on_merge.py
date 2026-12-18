@@ -8,6 +8,7 @@ import sys
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
@@ -548,6 +549,19 @@ class EvidenceTests(unittest.TestCase):
         t = FakeTracker({A: {"transition": 422, "transition_body": body}})
         rc, _ = run(f"Task: {A}", t)
         self.assertEqual(rc, 1)
+
+
+class HttpsOnlyTests(unittest.TestCase):
+    """The bearer token never goes to a plain-HTTP, file: or custom-scheme URL."""
+
+    def test_non_https_urls_are_refused_without_a_request(self) -> None:
+        for url in ("http://tracker.example/api", "file:///etc/passwd", "ftp://x/y", "HTTP://x"):
+            with self.subTest(url=url):
+                with mock.patch("urllib.request.urlopen") as urlopen:
+                    status, body = com.http_json("GET", url, token="t")
+                urlopen.assert_not_called()
+                self.assertEqual(status, 0)
+                self.assertIn("not https", body)
 
 
 if __name__ == "__main__":

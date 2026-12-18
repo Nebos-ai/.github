@@ -222,5 +222,18 @@ class ExpectedTenant(unittest.TestCase):
         self.assertEqual(code, 0)
 
 
+class HttpsOnlyTests(unittest.TestCase):
+    """The bearer token never goes to a plain-HTTP, file: or custom-scheme URL."""
+
+    def test_non_https_urls_are_refused_without_a_request(self) -> None:
+        for url in ("http://api.example/x", "file:///etc/passwd", "gopher://x"):
+            with self.subTest(url=url):
+                with mock.patch("urllib.request.urlopen") as urlopen:
+                    status, body = sync.call("GET", url, token="t")
+                urlopen.assert_not_called()
+                self.assertEqual(status, 0)
+                self.assertIn("not https", str(body))
+
+
 if __name__ == "__main__":
     unittest.main()
