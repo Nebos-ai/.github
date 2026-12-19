@@ -21,6 +21,9 @@ def warn(msg: str) -> None:
 
 
 def call(method: str, url: str, body=None, token=None, accept="application/json"):
+    if not url.lower().startswith("https://"):
+        # The bearer token must never travel over plain HTTP or reach a file:/custom scheme.
+        return 0, "refused: URL is not https"
     data = json.dumps(body).encode() if body is not None else None
     headers = {"Accept": accept}
     if token:

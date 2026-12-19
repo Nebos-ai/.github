@@ -228,6 +228,9 @@ def http_json(
     method: str, url: str, payload: dict[str, Any] | None = None, token: str | None = None
 ) -> tuple[int, Any]:
     """Minimal stdlib HTTP helper. Returns (status, parsed JSON or raw text); 0 on a network error."""
+    if not url.lower().startswith("https://"):
+        # The bearer token must never travel over plain HTTP or reach a file:/custom scheme.
+        return 0, "refused: URL is not https"
     data = json.dumps(payload).encode() if payload is not None else None
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if token:
