@@ -14,6 +14,12 @@
 # title, the MCP requirements gate's rule), so a PR that delivers every step closes its task
 # (task 3d7ab1bb). "- [ ]" lines tick nothing; a refused tick fails the run.
 #
+# Workaround review (AIEP-378): a kind:build or kind:fix task reaches done only when the PR body
+# has a valid "## Workaround review" section (the shape and rules of AIEP-230's done gate in
+# update_task_status: items with way, verdict and evidence, or none found with what was tried).
+# Without one the task moves to in_review with a comment naming what is missing, never done;
+# the run stays green. The review rides on the close comment.
+#
 # Evidence: every move to done names the merged PR (and the merge commit) as the tracker's
 # done-evidence gate asks (MTCE-65/MTCE-67), from MERGE_SHA, MERGED_AT and PR_CREATED_AT below.
 #

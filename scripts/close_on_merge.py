@@ -42,6 +42,37 @@ when it stores the record. Each ref is built only when its parts match the track
 because the tracker refuses malformed evidence in every mode; with nothing well formed the
 move is sent without evidence, as before. Moves to in_review send none.
 
+Workaround review (AIEP-378)
+----------------------------
+A task tagged ``kind:build`` or ``kind:fix`` reaches done only with its workaround review,
+the same rule the MCP done gate applies to ``update_task_status``, ``update_tasks_bulk`` and
+``task_checkpoint`` (AIEP-230, nebos-backend ``api/services/workaround_review.py``). The
+tracker cannot see a review recorded in the backend, so the review is read from the merged
+PR body: a heading whose text starts with "Workaround review" (any level, any case), running
+to the next heading of the same or a higher level. It holds either list items::
+
+    ## Workaround review
+    - way: another route sets the same status without the check
+      verdict: close
+      evidence: test_close_on_merge.py refuses it
+      area: security
+      soss_finding: 8ea918d6
+    - none_found_tried: read every caller of the script and each tracker route it uses
+
+or one fenced JSON block with the object ``update_task_status`` takes as its
+``workaround_review`` argument. The review must pass the backend's rules, ported here:
+each item has a ``way``, a ``verdict`` (adopt, close, remove_need) and ``evidence``; an item
+whose ``area`` is security, access or data names its ``soss_finding``; or, with no items,
+``none_found_tried`` says what was tried in 8 words or more. ``none found:`` is read as
+``none_found_tried``.
+
+With a valid review the task moves to done as before, and the close comment carries the
+review. Without one (no section, or one that breaks a rule) the task moves to in_review, never
+done, with a comment naming what is missing and how to close it through the done gate. The
+run stays green: a merge is never failed over a missing review. A task already done is not
+gated again, and a task that cannot be read is closed only when the PR carries a valid
+review; otherwise it is left as it is and the run is red.
+
 Behaviour kept from the per-repo copies
 ---------------------------------------
 - The task is read first. When its **verification** text asks for a live check (after
@@ -53,7 +84,8 @@ Behaviour kept from the per-repo copies
   idempotent.
 - The run is red only when at least one reference (UUID or short id) exists and the
   service key is missing or rejected, a short id lookup gets any answer but 200 or 404,
-  a covered step cannot be read or ticked, or a transition fails.
+  a covered step cannot be read or ticked, a transition fails, or a task cannot be read and
+  the PR carries no valid workaround review.
 
 The script uses only the Python standard library. It holds no secret and no tenant data:
 the key and the API base come from the environment.
@@ -110,6 +142,30 @@ _PR_NUMBER = re.compile(r"^[1-9][0-9]*$")
 _SHA = re.compile(r"^[0-9a-f]{7,40}$")
 
 DONE_GATE_ERROR = "task_done_gate_open_steps"
+
+# Workaround review rules, ported from nebos-backend api/services/workaround_review.py
+# (AIEP-230 / WRES-9). Keep these in step with that module: it is the definition.
+REVIEW_KINDS = frozenset({"kind:build", "kind:fix"})
+VERDICTS: tuple[str, ...] = ("adopt", "close", "remove_need")
+GUARDED_AREAS: tuple[str, ...] = ("security", "access", "data")
+AREAS: tuple[str, ...] = (*GUARDED_AREAS, "other")
+ITEM_KEYS = frozenset({"way", "verdict", "evidence", "area", "soss_finding"})
+MAX_ITEMS = 30
+TEXT_MAX_CHARS = 1000
+NONE_FOUND_MIN_WORDS = 8
+REVIEW_EVENT = "governance.workaround_review"
+REVIEW_COMMENT_MAX_CHARS = 6000
+
+_REVIEW_HEADING = "workaround review"
+_REVIEW_BULLET = re.compile(r"^(?P<indent>[ \t]*)[-*+][ \t]+(?:\[[ xX]\][ \t]+)?(?P<rest>.*)$")
+_REVIEW_FIELD = re.compile(r"^(?P<key>[A-Za-z*_` -]{1,40}?)[ \t]*:(?P<value>.*)$")
+_FIELD_ALIASES = {"none_found": "none_found_tried", "none_found_tried": "none_found_tried"}
+_MISSING_REVIEW = (
+    "a 'Workaround review' section in the PR body: each way the change could be used or "
+    "reached without its intended path, with its verdict (adopt, close or remove_need) and "
+    "evidence, and the security finding (soss_finding) for a security, access or data item; "
+    f"or none found with what was tried ({NONE_FOUND_MIN_WORDS} words or more)"
+)
 
 HttpFn = Callable[[str, str, "dict[str, Any] | None", "str | None"], "tuple[int, Any]"]
 
@@ -188,6 +244,225 @@ def step_covered(step: Mapping[str, Any], lines: list[str]) -> bool:
     step_id = _normalize(step.get("id") or "")
     prefix = _normalize(step.get("title") or "")[:_TITLE_PREFIX_CHARS].strip()
     return any((step_id and step_id in line) or (prefix and prefix in line) for line in lines)
+
+
+def needs_review(task: Mapping[str, Any] | None) -> bool:
+    """True for a task labelled kind:build or kind:fix (case and spaces ignored)."""
+    tags = (task or {}).get("tags") or []
+    return any(isinstance(t, str) and t.strip().lower() in REVIEW_KINDS for t in tags)
+
+
+def _text_ok(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip()) and len(value) <= TEXT_MAX_CHARS
+
+
+def _item_problems(index: int, item: Any) -> list[str]:
+    label = f"workaround_review.items[{index}]"
+    if not isinstance(item, dict):
+        return [f"{label} must be an object"]
+    unknown = sorted(set(item) - ITEM_KEYS)
+    if unknown:
+        return [f"{label} has unknown field(s): {', '.join(unknown)}"]
+    problems = [
+        f"{label}.{key} must be text of 1-{TEXT_MAX_CHARS} characters"
+        for key in ("way", "evidence")
+        if not _text_ok(item.get(key))
+    ]
+    if item.get("verdict") not in VERDICTS:
+        problems.append(f"{label}.verdict must be one of {', '.join(VERDICTS)}")
+    area = item.get("area", "other")
+    if area not in AREAS:
+        problems.append(f"{label}.area must be one of {', '.join(AREAS)}")
+    elif area in GUARDED_AREAS and not _text_ok(item.get("soss_finding")):
+        problems.append(
+            f"{label}.soss_finding is required for a {area} item: file it as a security "
+            "finding first, then name the finding here"
+        )
+    return problems
+
+
+def review_problems(review: Any) -> list[str]:
+    """What is wrong with a review, each problem naming its field; empty when it is valid.
+
+    The same checks, in the same order and words, as nebos-backend's ``review_problems``.
+    """
+    if not isinstance(review, dict):
+        return ["workaround_review must be an object"]
+    unknown = sorted(set(review) - {"items", "none_found_tried"})
+    if unknown:
+        return [f"workaround_review has unknown field(s): {', '.join(unknown)}"]
+    items = review.get("items") or []
+    if not isinstance(items, list):
+        return ["workaround_review.items must be a list"]
+    none_found = review.get("none_found_tried")
+    if none_found is not None and not _text_ok(none_found):
+        return [f"workaround_review.none_found_tried must be text of 1-{TEXT_MAX_CHARS} characters"]
+    if not items:
+        if none_found is None or len(none_found.split()) < NONE_FOUND_MIN_WORDS:
+            return [
+                "workaround_review needs items, or none_found_tried saying what was tried "
+                f"({NONE_FOUND_MIN_WORDS} words or more)"
+            ]
+        return []
+    if len(items) > MAX_ITEMS:
+        return [f"workaround_review.items holds at most {MAX_ITEMS} items (got {len(items)})"]
+    problems: list[str] = []
+    for index, item in enumerate(items):
+        problems.extend(_item_problems(index, item))
+    return problems
+
+
+def _review_section(body: str) -> tuple[bool, list[str], list[str]]:
+    """(found, plain lines, first fenced block's lines) of the body's first review section.
+
+    The section starts at a heading whose text starts with "Workaround review" (any case, any
+    level) and runs to the next heading of the same or a higher level. Headings inside fenced
+    code elsewhere in the body start nothing.
+    """
+    found = False
+    level: int | None = None
+    in_fence = False
+    blocks = 0
+    plain: list[str] = []
+    fenced: list[str] = []
+    for line in (body or "").splitlines():
+        if _FENCE.match(line):
+            in_fence = not in_fence
+            if in_fence and level is not None:
+                blocks += 1
+            continue
+        if in_fence:
+            if level is not None and blocks == 1:
+                fenced.append(line)
+            continue
+        heading = _HEADING.match(line)
+        if heading:
+            depth = len(heading.group(1))
+            if level is not None and depth <= level:
+                break
+            text = heading.group(2).strip().strip("*_`").strip().lower()
+            if level is None and text.startswith(_REVIEW_HEADING):
+                level, found = depth, True
+            continue
+        if level is not None:
+            plain.append(line)
+    return found, plain, fenced
+
+
+def _field_name(raw: str) -> str:
+    name = re.sub(r"[\s-]+", "_", raw.strip().strip("*_`").strip().lower())
+    return _FIELD_ALIASES.get(name, name)
+
+
+def _field_value(name: str, raw: str) -> str:
+    value = re.sub(r"^(?:\*\*|__)", "", raw.strip()).strip()
+    if name in ("verdict", "area"):
+        value = re.sub(r"[\s-]+", "_", value.strip("`*_. ").lower())
+    return value
+
+
+def _review_from_lines(lines: list[str]) -> dict[str, Any]:
+    """Build the review object from the section's list items and ``key: value`` lines."""
+    items: list[dict[str, Any]] = []
+    none_found: str | None = None
+    item: dict[str, Any] | None = None
+    last: tuple[dict[str, Any], str] | None = None
+    holder: dict[str, Any] = {}
+    for line in lines:
+        if not line.strip():
+            continue
+        bullet = _REVIEW_BULLET.match(line)
+        new_item = bullet is not None and len(bullet.group("indent").expandtabs(4)) < 2
+        rest = bullet.group("rest") if bullet else line.strip()
+        field = _REVIEW_FIELD.match(rest)
+        name = _field_name(field.group("key")) if field else ""
+        if field and name == "none_found_tried":
+            none_found = _field_value(name, field.group("value"))
+            holder["none_found_tried"] = none_found
+            item, last = None, (holder, "none_found_tried")
+            continue
+        if new_item:
+            item = {}
+            items.append(item)
+            last = None
+            if field:
+                item[name] = _field_value(name, field.group("value"))
+                last = (item, name)
+            continue
+        if field and (name in ITEM_KEYS or bullet is not None):
+            if item is None:
+                item = {}
+                items.append(item)
+            item[name] = _field_value(name, field.group("value"))
+            last = (item, name)
+            continue
+        if last is not None and line[:1] in (" ", "\t"):
+            target, key = last
+            target[key] = f"{target[key]} {line.strip()}".strip()
+            if target is holder:
+                none_found = holder[key]
+    review: dict[str, Any] = {}
+    if items:
+        review["items"] = items
+    if none_found is not None:
+        review["none_found_tried"] = none_found
+    return review
+
+
+def parse_workaround_review(body: str) -> tuple[dict[str, Any] | None, list[str], bool]:
+    """(review, problems, section found) for the PR body. Valid when problems is empty."""
+    found, plain, fenced = _review_section(body)
+    if not found:
+        return None, [f"Missing: {_MISSING_REVIEW}"], False
+    raw = "\n".join(fenced).strip()
+    if raw:
+        try:
+            review: Any = json.loads(raw)
+        except ValueError as exc:
+            return None, [f"the JSON block in the Workaround review section is not valid JSON ({exc})"], True
+        if isinstance(review, dict) and set(review) == {"workaround_review"}:
+            review = review["workaround_review"]
+    else:
+        review = _review_from_lines(plain)
+    problems = review_problems(review)
+    return (review if isinstance(review, dict) else None), problems, True
+
+
+def _one_line(value: Any) -> str:
+    return " ".join(str(value).split()).rstrip(" .;")
+
+
+def render_review(review: Mapping[str, Any]) -> str:
+    """The review as the task comment shows it, one line per item, at most 6000 characters."""
+    lines = ["Workaround review (from the PR body):"]
+    for item in review.get("items") or []:
+        parts = [f"{key}: {_one_line(item[key])}" for key in ("way", "verdict", "evidence") if key in item]
+        parts.append(f"area: {_one_line(item.get('area', 'other'))}")
+        if item.get("soss_finding"):
+            parts.append(f"soss_finding: {_one_line(item['soss_finding'])}")
+        lines.append("- " + "; ".join(parts))
+    if review.get("none_found_tried"):
+        lines.append(f"- none found; tried: {_one_line(review['none_found_tried'])}")
+    text = "\n".join(lines)
+    if len(text) > REVIEW_COMMENT_MAX_CHARS:
+        text = text[:REVIEW_COMMENT_MAX_CHARS] + " ..."
+    return text
+
+
+def missing_review_text(problems: list[str], found: bool) -> str:
+    """Why a build or fix task did not reach done, and how to close it through the done gate."""
+    what = (
+        "the PR's Workaround review section breaks these rules: " + "; ".join(problems)
+        if found
+        else problems[0] if problems else f"Missing: {_MISSING_REVIEW}"
+    )
+    return (
+        "It is a build or fix task, and it reaches done only with its workaround review, the "
+        f"same rule as the done gate in update_task_status. {what[:1].upper()}{what[1:]}. To "
+        "close it: send the review with update_task_status (its workaround_review argument), "
+        f"or record it with record_governance_event (event_type {REVIEW_EVENT}, the task in "
+        "its task_id argument, the review in metadata), then close the task again."
+    )
 
 
 def _iso_time(value: str) -> bool:
@@ -346,17 +621,27 @@ def run(env: Mapping[str, str], http: HttpFn = http_json) -> int:
         else:
             print(f"  ::notice::Comment on task {tid} failed (HTTP {c_status}): {str(c_body)[:100]}")
 
-    def read_task(tid: str) -> tuple[str | None, str | None] | None:
+    def read_task(tid: str) -> tuple[int, tuple[str | None, str | None, bool] | None]:
+        """(HTTP status, (task status, live check text or None, needs a review) or None)."""
         r_status, r_body = http("GET", f"{base}/api/v1/tasks/{tid}", None, bearer)
         if not _ok(r_status) or not isinstance(r_body, dict):
             print(f"  Reading task {tid} failed (HTTP {r_status}).")
-            return None
+            return r_status, None
         task = r_body["data"] if isinstance(r_body.get("data"), dict) else r_body
         m = _VERIFICATION.search(str(task.get("plain_summary") or ""))
         check = m.group(1).strip() if m else ""
-        return task.get("status"), (check if _LIVE_CHECK.search(check) else None)
+        live = check if _LIVE_CHECK.search(check) else None
+        return r_status, (task.get("status"), live, needs_review(task))
 
     covered = covered_lines(pr_body)
+    review, review_issues, review_found = parse_workaround_review(pr_body)
+    review_ok = review is not None and not review_issues
+    if review_ok:
+        print("The PR body carries a valid workaround review.")
+    elif review_found:
+        print("The PR body's workaround review breaks the rules: " + "; ".join(review_issues))
+    else:
+        print("The PR body has no workaround review section.")
     evidence = close_evidence(
         repo, pr_number, env.get("MERGE_SHA", ""), env.get("MERGED_AT", ""), env.get("PR_CREATED_AT", "")
     )
@@ -396,8 +681,27 @@ def run(env: Mapping[str, str], http: HttpFn = http_json) -> int:
                 ok = False
         return ticked, ok
 
+    def move_to_in_review(tid: str) -> bool | None:
+        """True when moved, None when the task is unknown (404), False when the move failed."""
+        t_status, t_body = http(
+            "POST", f"{base}/api/v1/tasks/{tid}/transition", {"to_status": "in_review"}, bearer
+        )
+        print(f"  HTTP {t_status}: {str(t_body)[:200]}")
+        if t_status == 404:
+            print(f"::warning::Task {tid} not found (HTTP 404); skipped.")
+            return None
+        if not _ok(t_status):
+            print(f"::warning::Failed to move task {tid} to in_review (HTTP {t_status}).")
+            return False
+        return True
+
+    review_note = "\n\n" + render_review(review) if review_ok and review is not None else ""
+
     for tid in ids:
-        read = read_task(tid)
+        r_status, read = read_task(tid)
+        if r_status == 404:
+            print(f"::warning::Task {tid} not found (HTTP 404); skipped (unknown id or wrong tenant).")
+            continue
         ticked: list[str] = []
         if read is None or read[0] != "done":
             ticked, tick_ok = tick_covered(tid)
@@ -408,35 +712,75 @@ def run(env: Mapping[str, str], http: HttpFn = http_json) -> int:
             else ""
         )
         if read is None:
-            print(f"::warning::Could not read task {tid}; closing it without the live-check rule.")
-        elif read[1]:
-            current, check = read
+            if not review_ok:
+                # Fail closed (AIEP-378): an unread task may be a build or fix task, so it is
+                # not closed without a review, and it is not moved anywhere else either.
+                print(
+                    f"::warning::Could not read task {tid}, so close-on-merge cannot tell whether "
+                    "it needs its workaround review, and the PR carries none; the task was left "
+                    "as it is."
+                )
+                failed = True
+                continue
+            print(
+                f"::warning::Could not read task {tid}; closing it without the live-check rule "
+                "(the PR carries a valid workaround review)."
+            )
+        current, check, reviewed_kind = read if read is not None else (None, None, True)
+        gated = reviewed_kind and current != "done"
+        if read is not None and check:
             if current == "done":
                 print(f"  Task {tid} is already done; not reopened.")
                 continue
             if current != "in_review":
                 print(f"Moving task {tid} to in_review (verification needs a live check).")
-                t_status, t_body = http(
-                    "POST", f"{base}/api/v1/tasks/{tid}/transition", {"to_status": "in_review"}, bearer
-                )
-                print(f"  HTTP {t_status}: {str(t_body)[:200]}")
-                if t_status == 404:
-                    print(f"::warning::Task {tid} not found (HTTP 404); skipped.")
+                moved_ok = move_to_in_review(tid)
+                if moved_ok is None:
                     continue
-                if not _ok(t_status):
-                    print(f"::warning::Failed to move task {tid} to in_review (HTTP {t_status}).")
+                if not moved_ok:
                     failed = True
                     continue
             moved = "stays in" if current == "in_review" else "moves to"
             shown = check if len(check or "") <= 1500 else (check or "")[:1500] + " ..."
+            extra = ""
+            if gated:
+                extra = (
+                    review_note
+                    + "\n\nWhen the check passes, send this review with update_task_status "
+                    "(its workaround_review argument) as you close the task."
+                    if review_ok
+                    else "\n\n" + missing_review_text(review_issues, review_found)
+                )
             comment(
                 tid,
                 f"Merged via {pr_label}. Its verification needs a check on the running service, "
                 f"so the task {moved} in_review, not done. Move it to done once this check "
-                f"passes:\n\n{shown}{note}",
+                f"passes:\n\n{shown}{extra}{note}",
             )
             continue
 
+        if gated and not review_ok:
+            print(
+                f"::notice::Task {tid} is a build or fix task and the PR carries no valid "
+                "workaround review; it goes to in_review, not done."
+            )
+            if current != "in_review":
+                print(f"Moving task {tid} to in_review (workaround review missing).")
+                moved_ok = move_to_in_review(tid)
+                if moved_ok is None:
+                    continue
+                if not moved_ok:
+                    failed = True
+                    continue
+            moved = "stays in" if current == "in_review" else "moves to"
+            comment(
+                tid,
+                f"Merged via {pr_label}, so the task {moved} in_review, not done. "
+                f"{missing_review_text(review_issues, review_found)}{note}",
+            )
+            continue
+
+        task_review = review_note if gated else ""
         print(f"Moving task {tid} to done.")
         done: dict[str, Any] = {"to_status": "done"}
         if evidence:
@@ -467,14 +811,14 @@ def run(env: Mapping[str, str], http: HttpFn = http_json) -> int:
                     for s in steps
                     if isinstance(s, dict)
                 ]
-                comment(tid, "\n".join(lines) + note)
+                comment(tid, "\n".join(lines) + task_review + note)
                 continue
         if not _ok(t_status):
             print(f"::warning::Failed to move task {tid} to done (HTTP {t_status}).")
             failed = True
             continue
         print(f"  Task {tid} moved to done.")
-        comment(tid, f"Closed by {pr_label}.{note}")
+        comment(tid, f"Closed by {pr_label}.{task_review}{note}")
 
     if failed:
         print("::error::One or more tasks failed to resolve, tick or transition; see the warnings above.")

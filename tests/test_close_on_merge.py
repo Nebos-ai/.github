@@ -1,4 +1,4 @@
-"""Fixtures for scripts/close_on_merge.py (NPTE-181, INFR-413). Standard library only."""
+"""Fixtures for scripts/close_on_merge.py (NPTE-181, INFR-413, AIEP-378). Standard library only."""
 
 from __future__ import annotations
 
@@ -80,6 +80,7 @@ class FakeTracker:
                 "id": task.get("id", tid),
                 "status": task.get("status", "todo"),
                 "plain_summary": task.get("summary", ""),
+                "tags": task.get("tags", []),
             }
         if path.endswith("/comments"):
             return 201, {"id": "c"}
@@ -549,6 +550,319 @@ class EvidenceTests(unittest.TestCase):
         t = FakeTracker({A: {"transition": 422, "transition_body": body}})
         rc, _ = run(f"Task: {A}", t)
         self.assertEqual(rc, 1)
+
+
+# Workaround review before done on build and fix tasks (AIEP-378).
+
+ITEM = {
+    "way": "Another tool sets the same stage without the decision check.",
+    "verdict": "close",
+    "evidence": "test_projects_acceptance_gate.py refuses it",
+}
+NONE_FOUND = "Read every caller of the script and each tracker route it uses"
+REVIEW_LIST = (
+    "## Workaround review\n"
+    "- way: The tracker transition route sets done without the gate.\n"
+    "  verdict: close\n"
+    "  evidence: test_close_on_merge.py moves an unreviewed fix to in_review\n"
+    "  area: security\n"
+    "  soss_finding: 8ea918d6\n"
+)
+REVIEW_NONE = f"## Workaround review\nNone found: {NONE_FOUND}.\n"
+FIX = ["space:security", "kind:fix"]
+BUILD = ["kind:build"]
+
+
+class ReviewRulesTests(unittest.TestCase):
+    """The same table as nebos-backend tests/api/services/test_workaround_review.py."""
+
+    def test_build_and_fix_tasks_need_a_review(self) -> None:
+        cases = [
+            (["space:system", "kind:build"], True),
+            ([" Kind:Fix "], True),
+            (["kind:research"], False),
+            ([], False),
+            (None, False),
+        ]
+        for tags, needed in cases:
+            with self.subTest(tags=tags):
+                self.assertIs(com.needs_review({"tags": tags}), needed)
+
+    def test_items_or_none_found_are_valid(self) -> None:
+        self.assertEqual(com.review_problems({"items": [ITEM]}), [])
+        self.assertEqual(com.review_problems({"none_found_tried": NONE_FOUND}), [])
+
+    def test_bad_reviews_name_the_field(self) -> None:
+        cases = [
+            ("text", "workaround_review must be an object"),
+            ({}, "workaround_review needs items, or none_found_tried"),
+            ({"none_found_tried": "nothing"}, "workaround_review needs items, or none_found_tried"),
+            ({"items": "x"}, "workaround_review.items must be a list"),
+            ({"items": [ITEM], "extra": 1}, "unknown field(s): extra"),
+            ({"items": [{**ITEM, "verdict": "ignore"}]}, "items[0].verdict must be one of"),
+            ({"items": [{**ITEM, "way": ""}]}, "items[0].way must be text"),
+            ({"items": [{**ITEM, "area": "money"}]}, "items[0].area must be one of"),
+            ({"items": [{**ITEM, "area": "security"}]}, "items[0].soss_finding is required for a security item"),
+            ({"items": [ITEM] * 31}, "holds at most 30 items"),
+        ]
+        for review, problem in cases:
+            with self.subTest(problem=problem):
+                problems = com.review_problems(review)
+                self.assertTrue(any(problem in p for p in problems), problems)
+
+    def test_a_security_item_with_its_finding_is_valid(self) -> None:
+        item = {**ITEM, "area": "access", "soss_finding": "SOSS finding 2b9e"}
+        self.assertEqual(com.review_problems({"items": [item]}), [])
+
+
+class ReviewParserTests(unittest.TestCase):
+    def test_list_items_with_fields(self) -> None:
+        review, problems, found = com.parse_workaround_review("Task: x\n" + REVIEW_LIST)
+        self.assertTrue(found)
+        self.assertEqual(problems, [])
+        self.assertEqual(
+            review,
+            {
+                "items": [
+                    {
+                        "way": "The tracker transition route sets done without the gate.",
+                        "verdict": "close",
+                        "evidence": "test_close_on_merge.py moves an unreviewed fix to in_review",
+                        "area": "security",
+                        "soss_finding": "8ea918d6",
+                    }
+                ]
+            },
+        )
+
+    def test_none_found_line(self) -> None:
+        review, problems, _ = com.parse_workaround_review(REVIEW_NONE)
+        self.assertEqual(problems, [])
+        self.assertEqual(review, {"none_found_tried": NONE_FOUND + "."})
+
+    def test_none_found_as_a_bullet_and_by_its_field_name(self) -> None:
+        for line in (f"- none found: {NONE_FOUND}", f"- none_found_tried: {NONE_FOUND}"):
+            with self.subTest(line=line):
+                review, problems, _ = com.parse_workaround_review(f"## Workaround review\n{line}\n")
+                self.assertEqual(problems, [])
+                self.assertEqual(review, {"none_found_tried": NONE_FOUND})
+
+    def test_short_none_found_is_refused(self) -> None:
+        _, problems, found = com.parse_workaround_review("## Workaround review\nNone found: looked.\n")
+        self.assertTrue(found)
+        self.assertIn("8 words or more", problems[0])
+
+    def test_json_block_is_the_update_task_status_argument(self) -> None:
+        body = "## Workaround review\n```json\n" + com.json.dumps({"items": [ITEM]}) + "\n```\n"
+        review, problems, _ = com.parse_workaround_review(body)
+        self.assertEqual(problems, [])
+        self.assertEqual(review, {"items": [ITEM]})
+
+    def test_json_block_wrapped_in_its_argument_name(self) -> None:
+        wrapped = com.json.dumps({"workaround_review": {"none_found_tried": NONE_FOUND}})
+        review, problems, _ = com.parse_workaround_review(f"## Workaround review\n```\n{wrapped}\n```\n")
+        self.assertEqual(problems, [])
+        self.assertEqual(review, {"none_found_tried": NONE_FOUND})
+
+    def test_bad_json_names_the_block(self) -> None:
+        _, problems, found = com.parse_workaround_review("## Workaround review\n```json\n{items: [\n```\n")
+        self.assertTrue(found)
+        self.assertIn("not valid JSON", problems[0])
+
+    def test_no_section_is_missing(self) -> None:
+        review, problems, found = com.parse_workaround_review("## Summary\n- way: x\n  verdict: close\n")
+        self.assertIsNone(review)
+        self.assertFalse(found)
+        self.assertIn("Missing: a 'Workaround review' section", problems[0])
+
+    def test_heading_inside_code_starts_nothing(self) -> None:
+        body = "```\n## Workaround review\n- way: a\n  verdict: close\n  evidence: b\n```\n"
+        self.assertFalse(com.parse_workaround_review(body)[2])
+
+    def test_section_ends_at_the_next_heading_of_its_level(self) -> None:
+        body = (
+            "## Workaround review\n- way: Route A sets done directly.\n### Detail\n"
+            "  verdict: close\n  evidence: test A\n## Verification\n- way: not in the section\n"
+        )
+        review, problems, _ = com.parse_workaround_review(body)
+        self.assertEqual(problems, [])
+        self.assertEqual(len(review["items"]), 1)
+
+    def test_bold_keys_checkboxes_and_spelled_verdicts(self) -> None:
+        body = (
+            "### **Workaround review**\n"
+            "- [x] **Way:** A second route reaches done.\n"
+            "  - **Verdict:** Remove need.\n"
+            "  - **Evidence:** the route is deleted in this PR\n"
+            "  - Area: other\n"
+        )
+        review, problems, _ = com.parse_workaround_review(body)
+        self.assertEqual(problems, [])
+        item = review["items"][0]
+        self.assertEqual(item["way"], "A second route reaches done.")
+        self.assertEqual(item["verdict"], "remove_need")
+        self.assertEqual(item["area"], "other")
+
+    def test_continuation_lines_join_the_field(self) -> None:
+        body = "## Workaround review\n- way: A route that\n  sets done: directly\n  verdict: close\n  evidence: e\n"
+        review, problems, _ = com.parse_workaround_review(body)
+        self.assertEqual(problems, [])
+        self.assertEqual(review["items"][0]["way"], "A route that sets done: directly")
+
+    def test_two_items(self) -> None:
+        body = (
+            "## Workaround review\n- way: one\n  verdict: adopt\n  evidence: e1\n"
+            "- way: two\n  verdict: close\n  evidence: e2\n"
+        )
+        review, problems, _ = com.parse_workaround_review(body)
+        self.assertEqual(problems, [])
+        self.assertEqual([i["way"] for i in review["items"]], ["one", "two"])
+
+    def test_unknown_field_is_named(self) -> None:
+        body = "## Workaround review\n- way: one\n  verdict: close\n  evidence: e\n- risk: high\n"
+        _, problems, _ = com.parse_workaround_review(body)
+        self.assertIn("workaround_review.items[1] has unknown field(s): risk", problems)
+
+    def test_security_item_without_finding_is_refused(self) -> None:
+        body = "## Workaround review\n- way: one\n  verdict: close\n  evidence: e\n  area: access\n"
+        _, problems, _ = com.parse_workaround_review(body)
+        self.assertIn("soss_finding is required for a access item", problems[0])
+
+    def test_render_shows_every_item_on_one_line(self) -> None:
+        review, _, _ = com.parse_workaround_review(REVIEW_LIST)
+        text = com.render_review(review)
+        self.assertTrue(text.startswith("Workaround review (from the PR body):"))
+        self.assertIn("verdict: close; evidence:", text)
+        self.assertIn("soss_finding: 8ea918d6", text)
+        long = {"items": [{**ITEM, "way": "x" * 900}] * 30}
+        self.assertLessEqual(len(com.render_review(long)), com.REVIEW_COMMENT_MAX_CHARS + 4)
+
+
+class ReviewRunTests(unittest.TestCase):
+    def test_fix_task_without_review_goes_to_in_review_with_a_comment(self) -> None:
+        t = FakeTracker({A: {"tags": FIX}})
+        rc, out = run(f"Task: {A}\n\n## Summary\nFixes it.", t, extra={"MERGE_SHA": "abcdef1"})
+        self.assertEqual(rc, 0)
+        self.assertEqual(t.transitions(), [(A, "in_review")])
+        self.assertEqual(t.done_evidence(), [])
+        body = t.comments()[0]
+        self.assertIn("moves to in_review, not done", body)
+        self.assertIn("Missing: a 'Workaround review' section", body)
+        self.assertIn("update_task_status", body)
+        self.assertIn("governance.workaround_review", body)
+        self.assertIn("no valid workaround review", out)
+
+    def test_build_task_with_list_review_closes_with_the_review_in_its_comment(self) -> None:
+        t = FakeTracker({A: {"tags": BUILD}})
+        rc, _ = run(f"Task: {A}\n\n{REVIEW_LIST}", t)
+        self.assertEqual(rc, 0)
+        self.assertEqual(t.transitions(), [(A, "done")])
+        self.assertEqual(len(t.comments()), 1)
+        self.assertIn("Closed by PR #7", t.comments()[0])
+        self.assertIn("Workaround review (from the PR body):", t.comments()[0])
+        self.assertIn("soss_finding: 8ea918d6", t.comments()[0])
+
+    def test_none_found_review_closes(self) -> None:
+        t = FakeTracker({A: {"tags": FIX}})
+        rc, _ = run(f"Task: {A}\n{REVIEW_NONE}", t)
+        self.assertEqual(rc, 0)
+        self.assertEqual(t.transitions(), [(A, "done")])
+        self.assertIn("none found; tried:", t.comments()[0])
+
+    def test_invalid_review_goes_to_in_review_naming_the_problem(self) -> None:
+        t = FakeTracker({A: {"tags": FIX}})
+        body = f"Task: {A}\n## Workaround review\n- way: w\n  verdict: ignore\n  evidence: e\n"
+        rc, _ = run(body, t)
+        self.assertEqual(rc, 0)
+        self.assertEqual(t.transitions(), [(A, "in_review")])
+        self.assertIn("breaks these rules: workaround_review.items[0].verdict must be one of", t.comments()[0])
+
+    def test_untagged_task_closes_without_a_review(self) -> None:
+        t = FakeTracker({A: {"tags": ["kind:research"]}})
+        rc, _ = run(f"Task: {A}", t)
+        self.assertEqual(rc, 0)
+        self.assertEqual(t.transitions(), [(A, "done")])
+        self.assertNotIn("Workaround review", t.comments()[0])
+
+    def test_fix_task_already_in_review_only_comments(self) -> None:
+        t = FakeTracker({A: {"tags": FIX, "status": "in_review"}})
+        rc, _ = run(f"Task: {A}", t)
+        self.assertEqual(rc, 0)
+        self.assertEqual(t.transitions(), [])
+        self.assertIn("stays in in_review, not done", t.comments()[0])
+
+    def test_done_fix_task_is_not_gated_or_reopened(self) -> None:
+        t = FakeTracker({A: {"tags": FIX, "status": "done", "transition": 409}})
+        rc, out = run(f"Task: {A}", t)
+        self.assertEqual(rc, 0)
+        self.assertEqual(t.transitions(), [(A, "done")])
+        self.assertIn("idempotent", out)
+        self.assertEqual(t.comments(), [])
+
+    def test_failed_move_to_in_review_is_red(self) -> None:
+        t = FakeTracker({A: {"tags": FIX, "transition": 500}})
+        rc, _ = run(f"Task: {A}", t)
+        self.assertEqual(rc, 1)
+        self.assertEqual(t.transitions(), [(A, "in_review")])
+        self.assertEqual(t.comments(), [])
+
+    def test_live_check_fix_task_without_review_names_both(self) -> None:
+        t = FakeTracker({A: {"tags": FIX, "status": "in_progress", "summary": "**verification**: check it live"}})
+        rc, _ = run(f"Task: {A}", t)
+        self.assertEqual(rc, 0)
+        self.assertEqual(t.transitions(), [(A, "in_review")])
+        self.assertIn("check on the running service", t.comments()[0])
+        self.assertIn("Missing: a 'Workaround review' section", t.comments()[0])
+
+    def test_live_check_fix_task_with_review_carries_it_for_the_close(self) -> None:
+        t = FakeTracker({A: {"tags": FIX, "status": "in_progress", "summary": "**verification**: check it live"}})
+        rc, _ = run(f"Task: {A}\n{REVIEW_LIST}", t)
+        self.assertEqual(rc, 0)
+        self.assertEqual(t.transitions(), [(A, "in_review")])
+        self.assertIn("Workaround review (from the PR body):", t.comments()[0])
+        self.assertIn("send this review with update_task_status", t.comments()[0])
+
+    def test_unreadable_task_without_review_is_left_and_red(self) -> None:
+        t = FakeTracker({A: {"get": 500}})
+        rc, out = run(f"Task: {A}", t)
+        self.assertEqual(rc, 1)
+        self.assertEqual(t.transitions(), [])
+        self.assertIn("left as it is", out)
+
+    def test_unreadable_task_with_review_closes(self) -> None:
+        t = FakeTracker({A: {"get": 500}})
+        rc, _ = run(f"Task: {A}\n{REVIEW_NONE}", t)
+        self.assertEqual(rc, 0)
+        self.assertEqual(t.transitions(), [(A, "done")])
+        self.assertIn("Workaround review (from the PR body):", t.comments()[0])
+
+    def test_one_pr_two_tasks_only_the_fix_waits(self) -> None:
+        t = FakeTracker({A: {"tags": FIX}, B: {}})
+        rc, _ = run(f"Refs: {A}, {B}", t)
+        self.assertEqual(rc, 0)
+        self.assertEqual(t.transitions(), [(A, "in_review"), (B, "done")])
+
+    def test_short_id_fix_task_is_gated(self) -> None:
+        t = FakeTracker({"AIEP-378": {"id": A}, A: {"tags": FIX}})
+        rc, _ = run("Task: AIEP-378", t)
+        self.assertEqual(rc, 0)
+        self.assertEqual(t.transitions(), [(A, "in_review")])
+
+    def test_steps_are_still_ticked_when_the_review_is_missing(self) -> None:
+        t = FakeTracker({A: {"tags": BUILD, "steps": steps((S1, "Wire the route", False))}})
+        rc, _ = run(f"Task: {A}\n## Requirements\n- [x] {S1}\n", t)
+        self.assertEqual(rc, 0)
+        self.assertEqual(t.patched(), [(A, S1)])
+        self.assertEqual(t.transitions(), [(A, "in_review")])
+        self.assertIn("Ticked by this merge", t.comments()[0])
+
+    def test_open_steps_with_review_keep_the_review_in_the_comment(self) -> None:
+        t = FakeTracker({A: {"tags": BUILD, "steps": steps((S1, "Wire the route", False), (S2, "Add the tests", False))}})
+        rc, _ = run(f"Task: {A}\n## Requirements\n- [x] {S1}\n{REVIEW_NONE}", t)
+        self.assertEqual(rc, 0)
+        self.assertEqual(t.transitions(), [(A, "done")])
+        self.assertIn("1 of 2 checklist steps are still open", t.comments()[0])
+        self.assertIn("Workaround review (from the PR body):", t.comments()[0])
 
 
 class HttpsOnlyTests(unittest.TestCase):
