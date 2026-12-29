@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -857,7 +858,7 @@ class ReviewRunTests(unittest.TestCase):
         self.assertIn("Ticked by this merge", t.comments()[0])
 
     def test_open_steps_without_review_leave_the_status_alone(self) -> None:
-        for status in ("todo", "in_progress", "in_review"):
+        for status in ("todo", "in_progress", "in_review", "blocked", "complete", "cancelled"):
             with self.subTest(status=status):
                 rows = steps((S1, "Wire the route", True), (S2, "Add the tests", False))
                 t = FakeTracker({A: {"tags": BUILD, "status": status, "steps": rows}})
@@ -866,7 +867,7 @@ class ReviewRunTests(unittest.TestCase):
                 self.assertEqual(t.transitions(), [])
                 self.assertEqual(len(t.comments()), 1)
                 body = t.comments()[0]
-                self.assertIn("1 of 2 checklist steps are still open, so the task stays open", body)
+                self.assertIn("1 of 2 checklist steps are still open, so its status was left as it is", body)
                 self.assertIn(f"- Add the tests ({S2})", body)
                 self.assertNotIn("Wire the route", body)
                 self.assertIn("Missing: a 'Workaround review' section", body)
@@ -882,6 +883,26 @@ class ReviewRunTests(unittest.TestCase):
         self.assertEqual(t.transitions(), [])
         self.assertIn("1 of 2 checklist steps are still open", t.comments()[0])
         self.assertIn("Ticked by this merge", t.comments()[0])
+
+    def test_a_long_comment_is_cut_and_still_names_the_review(self) -> None:
+        rows = steps(*((f"aaaaaaaa-0000-4000-8000-{n:012d}", "t" * 500, False) for n in range(50)))
+        long_field = json.dumps({"x" * 30000: 1})
+        for body in ("", f"\n## Workaround review\n```json\n{long_field}\n```\n"):
+            with self.subTest(review=bool(body)):
+                t = FakeTracker({A: {"tags": BUILD, "steps": rows}})
+                rc, _ = run(f"Task: {A}{body}", t)
+                self.assertEqual(rc, 0)
+                self.assertEqual(t.transitions(), [])
+                self.assertLessEqual(len(t.comments()[0]), 10000)
+                self.assertIn("reaches done only with its workaround review", t.comments()[0])
+                self.assertIn("50 of 50 checklist steps are still open", t.comments()[0])
+
+    def test_refused_tick_without_review_stays_and_fails_red(self) -> None:
+        t = FakeTracker({A: {"tags": FIX, "patch": 500, "steps": steps((S1, "Wire the route", False))}})
+        rc, _ = run(f"Task: {A}\n## Requirements\n- [x] {S1}\n", t)
+        self.assertEqual(rc, 1)
+        self.assertEqual(t.transitions(), [])
+        self.assertIn("1 of 1 checklist steps are still open", t.comments()[0])
 
     def test_open_steps_with_a_broken_review_name_the_problem(self) -> None:
         t = FakeTracker({A: {"tags": FIX, "steps": steps((S1, "Wire the route", False))}})

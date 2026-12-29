@@ -74,7 +74,7 @@ gated again, and a task that cannot be read is closed only when the PR carries a
 review; otherwise it is left as it is and the run is red.
 
 A task whose steps are not all ticked is only partly built, so a missing review does not move
-it to in_review: its status stays, and the comment names the open steps and the review. When
+it to in_review: its status stays, and the comment names the review and the open steps. When
 its steps cannot be read, the task is left as it is and the run is red.
 
 Behaviour kept from the per-repo copies
@@ -159,6 +159,8 @@ TEXT_MAX_CHARS = 1000
 NONE_FOUND_MIN_WORDS = 8
 REVIEW_EVENT = "governance.workaround_review"
 REVIEW_COMMENT_MAX_CHARS = 6000
+# The tracker refuses a comment over 10,000 characters, so a longer one is cut, never lost.
+COMMENT_MAX_CHARS = 9900
 
 _REVIEW_HEADING = "workaround review"
 _REVIEW_BULLET = re.compile(r"^(?P<indent>[ \t]*)[-*+][ \t]+(?:\[[ xX]\][ \t]+)?(?P<rest>.*)$")
@@ -543,16 +545,6 @@ def _open_steps_detail(body: Any) -> dict[str, Any] | None:
     return None
 
 
-def _open_steps_text(pr_label: str, steps: list[Any], count: Any, total: Any) -> str:
-    """The comment on a task that stays open because steps are unticked, one line per step."""
-    lines = [
-        f"Merged via {pr_label}, but {count} of {total} checklist steps are still "
-        "open, so the task stays open. Open steps:"
-    ]
-    lines += [f"- {s.get('title', '(untitled)')} ({s.get('id', '?')})" for s in steps if isinstance(s, dict)]
-    return "\n".join(lines)
-
-
 def _task_id_from(body: Any) -> str:
     """The task UUID in a GET /api/v1/tasks/<ref> answer (bare or under ``data``), or ''."""
     if not isinstance(body, dict):
@@ -629,6 +621,8 @@ def run(env: Mapping[str, str], http: HttpFn = http_json) -> int:
             ids.append(tid)
 
     def comment(tid: str, text: str) -> None:
+        if len(text) > COMMENT_MAX_CHARS:
+            text = text[:COMMENT_MAX_CHARS] + " ..."
         c_status, c_body = http("POST", f"{base}/api/v1/tasks/{tid}/comments", {"body": text}, bearer)
         if _ok(c_status):
             print(f"  Comment posted on task {tid}.")
@@ -794,10 +788,15 @@ def run(env: Mapping[str, str], http: HttpFn = http_json) -> int:
                     f"::notice::Task {tid} left as it is: {len(open_steps)} of {len(all_steps)} "
                     "checklist steps still open, and the PR carries no valid workaround review."
                 )
+                # The review comes before the lists, so a comment cut at the limit still names it.
+                listed = "\n".join(
+                    f"- {s.get('title', '(untitled)')} ({s.get('id', '?')})" for s in open_steps
+                )
                 comment(
                     tid,
-                    _open_steps_text(pr_label, open_steps, len(open_steps), len(all_steps))
-                    + f"\n\n{missing_review_text(review_issues, review_found)}{note}",
+                    f"Merged via {pr_label}. {len(open_steps)} of {len(all_steps)} checklist steps "
+                    "are still open, so its status was left as it is. "
+                    f"{missing_review_text(review_issues, review_found)}\n\nOpen steps:\n{listed}{note}",
                 )
                 continue
             print(
@@ -842,7 +841,16 @@ def run(env: Mapping[str, str], http: HttpFn = http_json) -> int:
                 print(
                     f"::notice::Task {tid} left open: {count} of {total} checklist steps still open."
                 )
-                comment(tid, _open_steps_text(pr_label, steps, count, total) + task_review + note)
+                lines = [
+                    f"Merged via {pr_label}, but {count} of {total} checklist steps are still "
+                    "open, so the task stays open. Open steps:"
+                ]
+                lines += [
+                    f"- {s.get('title', '(untitled)')} ({s.get('id', '?')})"
+                    for s in steps
+                    if isinstance(s, dict)
+                ]
+                comment(tid, "\n".join(lines) + task_review + note)
                 continue
         if not _ok(t_status):
             print(f"::warning::Failed to move task {tid} to done (HTTP {t_status}).")
