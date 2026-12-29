@@ -73,6 +73,10 @@ run stays green: a merge is never failed over a missing review. A task already d
 gated again, and a task that cannot be read is closed only when the PR carries a valid
 review; otherwise it is left as it is and the run is red.
 
+A task whose steps are not all ticked is only partly built, so a missing review does not move
+it to in_review: its status stays, and the comment names the open steps and the review. When
+its steps cannot be read, the task is left as it is and the run is red.
+
 Behaviour kept from the per-repo copies
 ---------------------------------------
 - The task is read first. When its **verification** text asks for a live check (after
@@ -84,8 +88,8 @@ Behaviour kept from the per-repo copies
   idempotent.
 - The run is red only when at least one reference (UUID or short id) exists and the
   service key is missing or rejected, a short id lookup gets any answer but 200 or 404,
-  a covered step cannot be read or ticked, a transition fails, or a task cannot be read and
-  the PR carries no valid workaround review.
+  a covered step cannot be read or ticked, a transition fails, or a task or its steps cannot
+  be read and the PR carries no valid workaround review.
 
 The script uses only the Python standard library. It holds no secret and no tenant data:
 the key and the API base come from the environment.
@@ -539,6 +543,16 @@ def _open_steps_detail(body: Any) -> dict[str, Any] | None:
     return None
 
 
+def _open_steps_text(pr_label: str, steps: list[Any], count: Any, total: Any) -> str:
+    """The comment on a task that stays open because steps are unticked, one line per step."""
+    lines = [
+        f"Merged via {pr_label}, but {count} of {total} checklist steps are still "
+        "open, so the task stays open. Open steps:"
+    ]
+    lines += [f"- {s.get('title', '(untitled)')} ({s.get('id', '?')})" for s in steps if isinstance(s, dict)]
+    return "\n".join(lines)
+
+
 def _task_id_from(body: Any) -> str:
     """The task UUID in a GET /api/v1/tasks/<ref> answer (bare or under ``data``), or ''."""
     if not isinstance(body, dict):
@@ -650,15 +664,20 @@ def run(env: Mapping[str, str], http: HttpFn = http_json) -> int:
     else:
         print(f"::warning::No well-formed close evidence from REPO={repo!r} PR_NUMBER={pr_number!r}.")
 
+    def read_steps(tid: str) -> tuple[int, list[Any] | None]:
+        """(HTTP status, the task's steps or None when they cannot be read)."""
+        l_status, l_body = http("GET", f"{base}/api/v1/tasks/{tid}/checklist", None, bearer)
+        items = l_body.get("items") if _ok(l_status) and isinstance(l_body, dict) else None
+        return l_status, items if isinstance(items, list) else None
+
     def tick_covered(tid: str) -> tuple[list[str], bool]:
         """Tick the task's open steps the PR marks [x]. Returns (ticked step lines, ok)."""
         if not covered:
             return [], True
-        l_status, l_body = http("GET", f"{base}/api/v1/tasks/{tid}/checklist", None, bearer)
+        l_status, items = read_steps(tid)
         if l_status == 404:
             return [], True  # unknown task: the transition below reports it
-        items = l_body.get("items") if _ok(l_status) and isinstance(l_body, dict) else None
-        if not isinstance(items, list):
+        if items is None:
             print(f"::warning::Could not read the steps of task {tid} (HTTP {l_status}); none ticked.")
             return [], False
         ticked: list[str] = []
@@ -760,6 +779,27 @@ def run(env: Mapping[str, str], http: HttpFn = http_json) -> int:
             continue
 
         if gated and not review_ok:
+            s_status, all_steps = read_steps(tid)
+            if all_steps is None:
+                print(
+                    f"::warning::Could not read the steps of task {tid} (HTTP {s_status}), so "
+                    "close-on-merge cannot tell whether it is finished; the task was left as it is."
+                )
+                failed = True
+                continue
+            open_steps = [s for s in all_steps if isinstance(s, dict) and not s.get("is_checked")]
+            if open_steps:
+                # Partly built: in_review would say the whole task is built and waits for a check.
+                print(
+                    f"::notice::Task {tid} left as it is: {len(open_steps)} of {len(all_steps)} "
+                    "checklist steps still open, and the PR carries no valid workaround review."
+                )
+                comment(
+                    tid,
+                    _open_steps_text(pr_label, open_steps, len(open_steps), len(all_steps))
+                    + f"\n\n{missing_review_text(review_issues, review_found)}{note}",
+                )
+                continue
             print(
                 f"::notice::Task {tid} is a build or fix task and the PR carries no valid "
                 "workaround review; it goes to in_review, not done."
@@ -802,16 +842,7 @@ def run(env: Mapping[str, str], http: HttpFn = http_json) -> int:
                 print(
                     f"::notice::Task {tid} left open: {count} of {total} checklist steps still open."
                 )
-                lines = [
-                    f"Merged via {pr_label}, but {count} of {total} checklist steps are still "
-                    "open, so the task stays open. Open steps:"
-                ]
-                lines += [
-                    f"- {s.get('title', '(untitled)')} ({s.get('id', '?')})"
-                    for s in steps
-                    if isinstance(s, dict)
-                ]
-                comment(tid, "\n".join(lines) + task_review + note)
+                comment(tid, _open_steps_text(pr_label, steps, count, total) + task_review + note)
                 continue
         if not _ok(t_status):
             print(f"::warning::Failed to move task {tid} to done (HTTP {t_status}).")
