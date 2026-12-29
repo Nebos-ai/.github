@@ -73,6 +73,10 @@ run stays green: a merge is never failed over a missing review. A task already d
 gated again, and a task that cannot be read is closed only when the PR carries a valid
 review; otherwise it is left as it is and the run is red.
 
+A task whose steps are not all ticked is only partly built, so a missing review does not move
+it to in_review: its status stays, and the comment names the review and the open steps. When
+its steps cannot be read, the task is left as it is and the run is red.
+
 Behaviour kept from the per-repo copies
 ---------------------------------------
 - The task is read first. When its **verification** text asks for a live check (after
@@ -84,8 +88,8 @@ Behaviour kept from the per-repo copies
   idempotent.
 - The run is red only when at least one reference (UUID or short id) exists and the
   service key is missing or rejected, a short id lookup gets any answer but 200 or 404,
-  a covered step cannot be read or ticked, a transition fails, or a task cannot be read and
-  the PR carries no valid workaround review.
+  a covered step cannot be read or ticked, a transition fails, or a task or its steps cannot
+  be read and the PR carries no valid workaround review.
 
 The script uses only the Python standard library. It holds no secret and no tenant data:
 the key and the API base come from the environment.
@@ -155,6 +159,8 @@ TEXT_MAX_CHARS = 1000
 NONE_FOUND_MIN_WORDS = 8
 REVIEW_EVENT = "governance.workaround_review"
 REVIEW_COMMENT_MAX_CHARS = 6000
+# The tracker refuses a comment over 10,000 characters, so a longer one is cut, never lost.
+COMMENT_MAX_CHARS = 9900
 
 _REVIEW_HEADING = "workaround review"
 _REVIEW_BULLET = re.compile(r"^(?P<indent>[ \t]*)[-*+][ \t]+(?:\[[ xX]\][ \t]+)?(?P<rest>.*)$")
@@ -615,6 +621,8 @@ def run(env: Mapping[str, str], http: HttpFn = http_json) -> int:
             ids.append(tid)
 
     def comment(tid: str, text: str) -> None:
+        if len(text) > COMMENT_MAX_CHARS:
+            text = text[:COMMENT_MAX_CHARS] + " ..."
         c_status, c_body = http("POST", f"{base}/api/v1/tasks/{tid}/comments", {"body": text}, bearer)
         if _ok(c_status):
             print(f"  Comment posted on task {tid}.")
@@ -650,15 +658,20 @@ def run(env: Mapping[str, str], http: HttpFn = http_json) -> int:
     else:
         print(f"::warning::No well-formed close evidence from REPO={repo!r} PR_NUMBER={pr_number!r}.")
 
+    def read_steps(tid: str) -> tuple[int, list[Any] | None]:
+        """(HTTP status, the task's steps or None when they cannot be read)."""
+        l_status, l_body = http("GET", f"{base}/api/v1/tasks/{tid}/checklist", None, bearer)
+        items = l_body.get("items") if _ok(l_status) and isinstance(l_body, dict) else None
+        return l_status, items if isinstance(items, list) else None
+
     def tick_covered(tid: str) -> tuple[list[str], bool]:
         """Tick the task's open steps the PR marks [x]. Returns (ticked step lines, ok)."""
         if not covered:
             return [], True
-        l_status, l_body = http("GET", f"{base}/api/v1/tasks/{tid}/checklist", None, bearer)
+        l_status, items = read_steps(tid)
         if l_status == 404:
             return [], True  # unknown task: the transition below reports it
-        items = l_body.get("items") if _ok(l_status) and isinstance(l_body, dict) else None
-        if not isinstance(items, list):
+        if items is None:
             print(f"::warning::Could not read the steps of task {tid} (HTTP {l_status}); none ticked.")
             return [], False
         ticked: list[str] = []
@@ -760,6 +773,32 @@ def run(env: Mapping[str, str], http: HttpFn = http_json) -> int:
             continue
 
         if gated and not review_ok:
+            s_status, all_steps = read_steps(tid)
+            if all_steps is None:
+                print(
+                    f"::warning::Could not read the steps of task {tid} (HTTP {s_status}), so "
+                    "close-on-merge cannot tell whether it is finished; the task was left as it is."
+                )
+                failed = True
+                continue
+            open_steps = [s for s in all_steps if isinstance(s, dict) and not s.get("is_checked")]
+            if open_steps:
+                # Partly built: in_review would say the whole task is built and waits for a check.
+                print(
+                    f"::notice::Task {tid} left as it is: {len(open_steps)} of {len(all_steps)} "
+                    "checklist steps still open, and the PR carries no valid workaround review."
+                )
+                # The review comes before the lists, so a comment cut at the limit still names it.
+                listed = "\n".join(
+                    f"- {s.get('title', '(untitled)')} ({s.get('id', '?')})" for s in open_steps
+                )
+                comment(
+                    tid,
+                    f"Merged via {pr_label}. {len(open_steps)} of {len(all_steps)} checklist steps "
+                    "are still open, so its status was left as it is. "
+                    f"{missing_review_text(review_issues, review_found)}\n\nOpen steps:\n{listed}{note}",
+                )
+                continue
             print(
                 f"::notice::Task {tid} is a build or fix task and the PR carries no valid "
                 "workaround review; it goes to in_review, not done."
